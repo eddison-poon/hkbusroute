@@ -1,4 +1,5 @@
 import { DEMO, REFRESH_MS } from "./config.js";
+import { requestPosition } from "./geo.js";
 import { fetchStopBoard } from "./realtime.js";
 import {
   COMPANY,
@@ -99,6 +100,29 @@ function setPlace(place, { moveMap = true } = {}) {
   void renderBoard();
 }
 
+let geoToken = 0;
+
+function applyGeo(result) {
+  if (!result.ok) {
+    state.geo = result.status;
+    renderBanner();
+    return;
+  }
+  const position = result.position;
+  state.geo = "granted";
+  state.accuracy = position.coords.accuracy;
+  if (state.followGeo) {
+    setPlace({
+      lat: position.coords.latitude,
+      lon: position.coords.longitude,
+      source: "geo",
+      accuracy: position.coords.accuracy,
+    });
+  } else {
+    renderBanner();
+  }
+}
+
 function requestGeo() {
   if (!window.isSecureContext) {
     state.geo = "insecure";
@@ -110,29 +134,15 @@ function requestGeo() {
     renderBanner();
     return;
   }
+  const token = ++geoToken;
   state.geo = "requesting";
   renderBanner();
-  navigator.geolocation.getCurrentPosition(
-    (position) => {
-      state.geo = "granted";
-      state.accuracy = position.coords.accuracy;
-      if (state.followGeo) {
-        setPlace({
-          lat: position.coords.latitude,
-          lon: position.coords.longitude,
-          source: "geo",
-          accuracy: position.coords.accuracy,
-        });
-      } else {
-        renderBanner();
-      }
-    },
-    (error) => {
-      state.geo = error.code === 1 ? "denied" : error.code === 3 ? "timeout" : "unavailable";
-      renderBanner();
-    },
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 20000 },
-  );
+  requestPosition((success, error, options) => {
+    navigator.geolocation.getCurrentPosition(success, error, options);
+  }).then((result) => {
+    if (token !== geoToken) return;
+    applyGeo(result);
+  });
 }
 
 function geoSentence() {
@@ -581,7 +591,6 @@ async function boot() {
   wire();
   renderBanner();
   renderPlace();
-  requestGeo();
   try {
     state.bundle = await loadBundle();
     if (state.bundle.demo && state.place.source === "demo") {
