@@ -1,0 +1,10 @@
+{
+  "name": "hkbusroute",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8787",
+    "test": "node --test",
+    "build-data": "python3 scripts/build_data.py"
+  }
+}

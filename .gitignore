@@ -1,0 +1,5 @@
+.cache/
+__pycache__/
+*.tmp
+.DS_Store
+node_modules/
