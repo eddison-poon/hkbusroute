@@ -109,6 +109,9 @@ export function nearestStops(stops, lat, lon, limit = 8) {
   return ranked.slice(0, limit);
 }
 
+/** Nearest stops the quick filter reads. Wide enough that a route one street over still appears. */
+export const FILTER_POOL = 80;
+
 export function formatDistance(meters) {
   if (meters < 1000) return `${Math.round(meters)} 米`;
   return `${(meters / 1000).toFixed(1)} 公里`;
@@ -164,6 +167,82 @@ export function toggleMode(modes, mode) {
   if (enabled <= 1) return next;
   next[mode] = false;
   return next;
+}
+
+/** Case-insensitive substring. An empty query matches every field. */
+export function includesQuery(query, ...parts) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  if (!needle) return true;
+  return parts.some((part) => String(part ?? "").toLowerCase().includes(needle));
+}
+
+function compactPlace(text) {
+  return String(text || "").toLowerCase().replace(/[\s()（）／/.,，、\-]+/g, "");
+}
+
+function sameTerminus(signed, terminus) {
+  const left = compactPlace(signed);
+  const right = compactPlace(terminus);
+  if (!left || !right) return false;
+  if (left === right || left.startsWith(right) || right.startsWith(left)) return true;
+  let shared = 0;
+  const length = Math.min(left.length, right.length);
+  while (shared < length && left[shared] === right[shared]) shared += 1;
+  return shared >= 2;
+}
+
+/**
+ * The other end of this trip. Used when the card signs one terminus
+ * (往 銅鑼灣) and the rider still means the origin (堅尼地城).
+ * A short-working such as 往 德輔道中 does not inherit the route's other terminus.
+ */
+export function directionOrigin(route, destTc, destEn) {
+  if (!route) return ["", ""];
+  const signed = [destTc, destEn];
+  const outboundOrigin = [route.t, route.e];
+  const outboundDest = [route.d, route.f];
+  const hits = (terminus) => signed.some((name) => terminus.some((end) => sameTerminus(name, end)));
+  const towardDest = hits(outboundDest);
+  const towardOrigin = hits(outboundOrigin);
+  if (towardDest && !towardOrigin) return outboundOrigin;
+  if (towardOrigin && !towardDest) return outboundDest;
+  return ["", ""];
+}
+
+function patternMatches(pattern, query, routes, heads) {
+  const route = routes[pattern[0]] || {};
+  const head = heads[pattern[2]] || {};
+  const number = route.n || routeNumber(pattern[0]);
+  const origin = directionOrigin(route, head.t, head.e);
+  return includesQuery(query, number, head.t, head.e, origin[0], origin[1]);
+}
+
+/**
+ * Shortlist nearby stops.
+ * Matches the route number, the stop name, and the signed destination
+ * in Chinese and English — the text on the card — plus that trip's origin.
+ * A stop whose name matches keeps every route. Otherwise only matching
+ * routes stay, and a stop with none is dropped.
+ * An empty or blank query returns the list unchanged.
+ * `ranked` items are `{ s, d }` from nearestStops, or plain stop objects.
+ */
+export function filterNearby(ranked, query, routes = {}, heads = []) {
+  const needle = String(query ?? "").trim();
+  if (!needle) return ranked || [];
+  const out = [];
+  for (const item of ranked || []) {
+    const stop = item?.s || item;
+    if (!stop) continue;
+    if (includesQuery(needle, stop.n, stop.e)) {
+      out.push(item);
+      continue;
+    }
+    const patterns = (stop.r || []).filter((pattern) => patternMatches(pattern, needle, routes, heads));
+    if (!patterns.length) continue;
+    const nextStop = { ...stop, r: patterns };
+    out.push(item?.s ? { ...item, s: nextStop } : nextStop);
+  }
+  return out;
 }
 
 export function companyMatches(routeId, company) {

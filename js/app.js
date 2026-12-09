@@ -3,9 +3,13 @@ import { requestPosition } from "./geo.js";
 import { fetchStopBoard } from "./realtime.js";
 import {
   COMPANY,
+  FILTER_POOL,
+  directionOrigin,
+  filterNearby,
   formatClock,
   formatDistance,
   formatRelative,
+  includesQuery,
   matchArrivals,
   nearestStops,
   routeNumber,
@@ -27,6 +31,8 @@ const state = {
   renderToken: 0,
   liveToken: 0,
   modes: { mtr: true, bus: true },
+  query: "",
+  filterTimer: 0,
   abort: null,
 };
 
@@ -224,7 +230,10 @@ function stopsForModes() {
 }
 
 function rankedStops(limit = 16) {
-  return nearestStops(stopsForModes(), state.place.lat, state.place.lon, limit);
+  const query = String(state.query || "").trim();
+  const pool = query ? Math.max(limit, FILTER_POOL) : limit;
+  const nearest = nearestStops(stopsForModes(), state.place.lat, state.place.lon, pool);
+  return filterNearby(nearest, state.query, state.bundle.routes, state.bundle.heads);
 }
 
 function boardFor(stop) {
@@ -318,19 +327,32 @@ function operatorLabel(row, route) {
   return COMPANY[route.co] || "";
 }
 
+function rowVisible(stop, row) {
+  const query = String(state.query || "").trim();
+  if (!query || includesQuery(query, stop.n, stop.e)) return true;
+  const route = state.bundle.routes[row.routeId] || {};
+  const number = route.n || routeNumber(row.routeId);
+  const origin = directionOrigin(route, row.destTc, row.destEn);
+  return includesQuery(query, number, row.destTc, row.destEn, origin[0], origin[1]);
+}
+
 function renderStops(shown, more) {
   const root = $("stops");
   const now = Date.now();
   root.replaceChildren();
   if (!shown.length) {
-    root.append(el("p", { class: "empty" }, "沒有符合所選交通工具的車站。"));
+    const query = String(state.query || "").trim();
+    const message = query
+      ? "沒有符合快速篩選的車站或路線。"
+      : "沒有符合所選交通工具的車站。";
+    root.append(el("p", { class: "empty" }, message));
     return;
   }
   if (shown[0].d > 1200) {
     root.append(el("p", { class: "note" }, `最近的車站距離 ${formatDistance(shown[0].d)}。`));
   }
   for (const { s: stop, d } of shown) {
-    const rows = rowsFor(stop, now);
+    const rows = rowsFor(stop, now).filter((row) => rowVisible(stop, row));
     const card = el("article", { class: "stop", id: `stop-${stop.i}` });
     card.append(el("h2", {}, stop.n));
     if (stop.e) card.append(el("p", { class: "en-name" }, stop.e));
@@ -427,17 +449,36 @@ function renderMarkers(shown) {
   }
 }
 
-async function renderBoard() {
-  if (!state.bundle) return;
-  const token = ++state.renderToken;
+function paintBoard() {
   const ranked = rankedStops(16);
   const shown = ranked.slice(0, state.showCount);
-  if (token !== state.renderToken) return;
   state.hasMore = ranked.length > shown.length;
   state.shown = shown;
   renderAlerts(shown);
   renderStops(shown, state.hasMore);
   renderMarkers(shown);
+  return shown;
+}
+
+function stopNeedsLive(stop) {
+  if (state.live?.byStop?.[stop.i]) return false;
+  if (state.fetching?.has(stop.i)) return false;
+  return true;
+}
+
+function scheduleLiveFill() {
+  clearTimeout(state.filterTimer);
+  state.filterTimer = setTimeout(() => {
+    const shown = state.shown || [];
+    if (!shown.length) return;
+    if (shown.some(({ s }) => stopNeedsLive(s))) void refreshLive(shown);
+  }, 250);
+}
+
+async function renderBoard() {
+  if (!state.bundle) return;
+  clearTimeout(state.filterTimer);
+  const shown = paintBoard();
   void refreshLive(shown);
 }
 
@@ -458,6 +499,7 @@ async function refreshLive(shown) {
   const stops = shown || state.shown || rankedStops(state.showCount);
   if (!stops.length) return;
   const token = ++state.liveToken;
+  state.fetching = new Set(stops.map(({ s }) => s.i));
   state.abort?.abort();
   const abort = new AbortController();
   state.abort = abort;
@@ -479,12 +521,16 @@ async function refreshLive(shown) {
     anyError = true;
   }
   if (token !== state.liveToken) return;
-  state.live = { byStop: next, fetchedAt: Date.now(), error: anyError };
+  state.fetching = null;
+  state.live = {
+    byStop: { ...(state.live?.byStop || {}), ...next },
+    fetchedAt: Date.now(),
+    error: anyError,
+  };
   state.liveError = anyError && Object.values(next).every((item) => item.error) ? "offline" : "";
   renderBanner();
-  renderAlerts(stops);
-  renderStops(stops, state.hasMore);
-  renderMarkers(stops);
+  const visible = paintBoard();
+  if (visible.some(({ s }) => !state.live.byStop[s.i])) void refreshLive(visible);
 }
 
 function shortPlace(result) {
@@ -573,6 +619,14 @@ function wire() {
       void renderBoard();
     });
   });
+  const applyQuickFilter = () => {
+    state.query = $("quick-filter").value;
+    if (!state.bundle) return;
+    const shown = paintBoard();
+    if (shown.some(({ s }) => stopNeedsLive(s))) scheduleLiveFill();
+  };
+  $("quick-filter").addEventListener("input", applyQuickFilter);
+  $("quick-filter").addEventListener("search", applyQuickFilter);
   $("coord-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const lat = Number($("lat").value);
